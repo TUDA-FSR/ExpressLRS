@@ -433,6 +433,20 @@ bool isThisAMavPacket(uint8_t *buffer, uint16_t bufferSize)
     return false;
 }
 
+uint16_t buildMAVLinkRadioStatus(uint8_t downlinkLq, uint8_t uplinkLq, int8_t downlinkSnr, int8_t uplinkSnr,
+                                 uint8_t txbufFree, uint8_t *buffer)
+{
+    mavlink_radio_status_t radioStatus{};
+    radioStatus.rssi = downlinkLq * 254 / 100;
+    radioStatus.remrssi = uplinkLq * 254 / 100;
+    radioStatus.noise = (uint8_t)downlinkSnr;
+    radioStatus.remnoise = (uint8_t)uplinkSnr;
+    radioStatus.txbuf = txbufFree;
+    mavlink_message_t msg;
+    mavlink_msg_radio_status_encode(255, MAV_COMP_ID_TELEMETRY_RADIO, &msg, &radioStatus);
+    return mavlink_msg_to_send_buffer(buffer, &msg);
+}
+
 uint16_t buildMAVLinkELRSModeChange(uint8_t mode, uint8_t *buffer)
 {
     constexpr uint8_t ELRS_MODE_CHANGE = 0x8;
