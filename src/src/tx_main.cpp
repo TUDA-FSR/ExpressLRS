@@ -35,6 +35,7 @@ void sendMAVLinkTelemetryToBackpack(uint8_t *) {}
 #include "CRSFParser.h"
 #include "CRSFRouter.h"
 #include "MAVLink.h"
+#include "MAVLinkFrameBoundary.h"
 #include "TXModuleEndpoint.h"
 #include "TXOTAConnector.h"
 #include "TXUSBConnector.h"
@@ -75,6 +76,10 @@ static enum { stbIdle, stbRequested, stbBoosting } syncTelemBoostState = stbIdle
 
 static uint32_t LastTLMpacketRecv_Ms = 0;
 static uint32_t LinkStatsLastReported_Ms = 0;
+// MAVLink mode: RADIO_STATUS for a ground station on USB or the backpack, written between two frames of the downlink
+static MAVLinkFrameBoundary mavlinkDownlinkFrames;
+static bool radioStatusPending = false;
+static uint32_t radioStatusPendingSince_Ms = 0;
 static uint32_t RxDisconnected_Ms = 0;
 static bool commitInProgress = false;
 
@@ -1390,6 +1395,70 @@ static void cyclePower()
   }
 }
 
+// Write MAVLink bytes to the ground station: USB, and the backpack if there is one
+static void writeMAVLinkToGround(const uint8_t *data, uint8_t count)
+{
+  if (count == 0)
+  {
+    return;
+  }
+  TxUSB->write(data, count);
+  if (TxUSB != BackpackOrLogStrm)
+  {
+    uint8_t framed[CRSF_FRAME_NOT_COUNTED_BYTES + CRSF_MAX_PACKET_LEN];
+    framed[0] = CRSF_ADDRESS_USB;
+    framed[1] = count;
+    memcpy(framed + CRSF_FRAME_NOT_COUNTED_BYTES, data, count);
+    sendMAVLinkTelemetryToBackpack(framed);
+  }
+}
+
+// Send a pending RADIO_STATUS if the downlink is between two frames. A report that finds no gap within a second
+// is dropped: the next one is due anyway.
+static void sendRadioStatusIfBetweenFrames(uint32_t now)
+{
+  if (!radioStatusPending)
+  {
+    return;
+  }
+  if (!mavlinkDownlinkFrames.atBoundary())
+  {
+    if (now - radioStatusPendingSince_Ms > 1000)
+    {
+      radioStatusPending = false;
+    }
+    return;
+  }
+  radioStatusPending = false;
+  uint8_t buf[32]; // RADIO_STATUS is 21 bytes in MAVLink 2
+  const uint8_t txbufFree = (UART_INPUT_BUF_LEN - uartInputBuffer.size()) * 100 / UART_INPUT_BUF_LEN;
+  const uint16_t len = buildMAVLinkRadioStatus(linkStats.downlink_Link_quality, linkStats.uplink_Link_quality,
+                                               linkStats.downlink_SNR, linkStats.uplink_SNR, txbufFree, buf);
+  writeMAVLinkToGround(buf, (uint8_t)len);
+  mavlinkDownlinkFrames.feed(buf, len);
+}
+
+// Forward downlink MAVLink to the ground station. A pending RADIO_STATUS goes in at the first frame end of the chunk:
+// on a busy downlink, chunks seldom end between frames.
+static void forwardMAVLinkToGround(const uint8_t *data, uint8_t count, uint32_t now)
+{
+  while (radioStatusPending && count > 0)
+  {
+    const uint8_t n = (uint8_t)mavlinkDownlinkFrames.feedToBoundary(data, count);
+    writeMAVLinkToGround(data, n);
+    data += n;
+    count -= n;
+    sendRadioStatusIfBetweenFrames(now);
+    if (n == 0 && radioStatusPending)
+    {
+      break; // cannot happen (n == 0 means between frames), but never loop without progress
+    }
+  }
+  writeMAVLinkToGround(data, count);
+  mavlinkDownlinkFrames.feed(data, count);
+  sendRadioStatusIfBetweenFrames(now);
+}
+
 static void checkSendLinkStatsToHandset(uint32_t now)
 {
   if ((now - LinkStatsLastReported_Ms) > firmwareOptions.tlm_report_interval)
@@ -1413,7 +1482,14 @@ static void checkSendLinkStatsToHandset(uint32_t now)
     crsfRouter.deliverMessage(&otaConnector, &linkStatisticsFrame.h);
     sendCRSFTelemetryToBackpack((uint8_t *)&linkStatisticsFrame);
     LinkStatsLastReported_Ms = now;
+    // In MAVLink mode USB and the backpack get no CRSF link statistics: report the link to the ground station
+    if (config.GetLinkMode() == TX_MAVLINK_MODE)
+    {
+      radioStatusPending = true;
+      radioStatusPendingSince_Ms = now;
+    }
   }
+  sendRadioStatusIfBetweenFrames(now);
 }
 
 void setup()
@@ -1567,13 +1643,8 @@ void loop()
           const uint8_t count = CRSFinBuffer[CRSF_TELEMETRY_LENGTH_INDEX];
           // Convert to CRSF telemetry where we can and send to handset
           convert_mavlink_to_crsf_telem(CRSF_ADDRESS_RADIO_TRANSMITTER, CRSFinBuffer, count);
-          // forward raw mavlink data to USB
-          TxUSB->write(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count);
-          // And to the backpack if we have one
-          if (TxUSB != BackpackOrLogStrm)
-          {
-            sendMAVLinkTelemetryToBackpack(CRSFinBuffer);
-          }
+          // forward raw mavlink data to USB and the backpack, and a pending RADIO_STATUS once a frame is complete
+          forwardMAVLinkToGround(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, count, now);
         }
       }
       // a CRSF frame has at least a type and crc. RC channels only come from the handset, TXModuleEndpoint would
